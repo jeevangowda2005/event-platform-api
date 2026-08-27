@@ -3,5 +3,6 @@ from django.urls import path, include
 
 urlpatterns = [
     path('admin/', admin.site.urls),
-    # API route endpoints will be attached here for accounts and events
+    path('api/auth/', include('apps.accounts.urls')),
 ]
+

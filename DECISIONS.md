@@ -26,11 +26,11 @@
 - **Context**: Prevent brute-force attacks, unsafe resend behavior, and data leakage.
 - **Decision**:
   - OTPs are 6-digit cryptographically secure numeric codes.
-  - OTPs are hashed using SHA-256 before database storage. Plaintext OTP is never stored or logged.
-  - Generating a new OTP immediately marks previous unverified OTPs as superseded (`is_used=True`).
-  - Strict 60-second resend cooldown and 5-minute TTL.
-  - Maximum 3 failed verification attempts before invalidating the OTP.
-  - Successful verification invalidates the OTP.
+  - OTPs are hashed using SHA-256 with a unique per-OTP salt (`hashlib.sha256(f"{salt}:{otp}".encode())`) before database storage. Plaintext OTP is never stored in DB or logged.
+  - Generating a new OTP immediately marks previous unverified OTPs as superseded (`is_invalidated=True`).
+  - Strict 60-second resend cooldown (`resend_cooldown`) and 5-minute TTL (`otp_expired`).
+  - Maximum 3 failed verification attempts before invalidating the OTP (`otp_attempts_exhausted`).
+  - Successful verification invalidates the OTP (`is_used=True`).
   - OTP is delivered via Django console email backend and NEVER returned in API responses or written to standard logs.
 
 ## Decision 5: Standardized Error Payload

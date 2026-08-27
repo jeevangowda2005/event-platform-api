@@ -4,6 +4,44 @@ from rest_framework import status
 from django.db import IntegrityError
 
 
+def extract_error_code(exc):
+    """
+    Extracts the machine-readable error code from DRF APIExceptions,
+    ErrorDetail objects, or nested validation dicts/lists.
+    Generic field errors (required, invalid, invalid_choice, etc.) map to 'validation_error'.
+    """
+    raw_code = None
+    if hasattr(exc, 'detail'):
+        detail = exc.detail
+        if hasattr(detail, 'code') and detail.code:
+            raw_code = str(detail.code)
+        elif isinstance(detail, dict):
+            if 'code' in detail and isinstance(detail['code'], str):
+                raw_code = str(detail['code'])
+            else:
+                for val in detail.values():
+                    if isinstance(val, list) and len(val) > 0 and hasattr(val[0], 'code') and val[0].code:
+                        raw_code = str(val[0].code)
+                        break
+                    elif hasattr(val, 'code') and val.code:
+                        raw_code = str(val.code)
+                        break
+        elif isinstance(detail, list) and len(detail) > 0:
+            if hasattr(detail[0], 'code') and detail[0].code:
+                raw_code = str(detail[0].code)
+
+    if not raw_code and hasattr(exc, 'code') and exc.code:
+        raw_code = str(exc.code)
+
+    if not raw_code:
+        raw_code = str(getattr(exc, 'default_code', 'validation_error'))
+
+    if raw_code in ('invalid', 'invalid_choice', 'required', 'blank', 'null', 'error'):
+        return 'validation_error'
+
+    return raw_code
+
+
 def custom_exception_handler(exc, context):
     """
     Global exception handler that returns all error responses in a uniform format:
@@ -12,17 +50,7 @@ def custom_exception_handler(exc, context):
     response = exception_handler(exc, context)
 
     if response is not None:
-        error_code = getattr(exc, 'default_code', 'error')
-
-        # Check if error_code is customized on exception instance
-        if hasattr(exc, 'detail') and isinstance(exc.detail, dict) and 'code' in exc.detail:
-            error_code = exc.detail['code']
-        elif hasattr(exc, 'code') and exc.code:
-            error_code = exc.code
-
-        if error_code in ('invalid', 'error'):
-            error_code = 'validation_error'
-
+        error_code = extract_error_code(exc)
 
         detail_data = response.data
         if isinstance(detail_data, dict):
@@ -43,18 +71,14 @@ def custom_exception_handler(exc, context):
                     else:
                         errors.append(msg_str)
                 detail_msg = "; ".join(errors) if errors else "Invalid input."
-                if error_code == 'error':
-                    error_code = 'validation_error'
         elif isinstance(detail_data, list):
             detail_msg = "; ".join([str(m) for m in detail_data])
-            if error_code == 'error':
-                error_code = 'validation_error'
         else:
             detail_msg = str(detail_data)
 
         response.data = {
             'detail': detail_msg,
-            'code': str(error_code)
+            'code': error_code
         }
         return response
 

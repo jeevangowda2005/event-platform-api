@@ -29,3 +29,38 @@ This document records key user instructions, architectural prompt guidelines, an
 - Installed Django 4.2+, DRF, SimpleJWT, psycopg2-binary, python-decouple.
 - Initialized Django project `config` and application directories (`apps/common`, `apps/accounts`, `apps/events`).
 - Configured global exception handler, pagination, and settings.
+
+---
+
+## Phase 2: Accounts & OTP Subsystem
+
+### Prompt Summary
+- Implement authentication, user roles/profile, email verification, 6-digit OTP, signup, login, and refresh token endpoints.
+- Do NOT implement Events or Enrollment yet.
+- Explicit Constraints:
+  - User model: Django default `User` ONLY. No custom user model. No `AUTH_USER_MODEL` modification.
+  - Signup accepts ONLY `email`, `password`, `role`. `username` MUST NEVER be accepted in signup request payloads.
+  - `Profile` model linked 1-to-1 with `User` storing `role` (`SEEKER`, `FACILITATOR`) and `is_verified`.
+  - OTP generation: Cryptographically secure 6-digit OTP code, SHA-256 salted hash storage, 300s TTL, 3-attempt limit, 60s resend cooldown, generating OTP2 invalidates OTP1 immediately.
+  - Verification marks `Profile.is_verified=True`, invalidates OTP.
+  - Resend enforces 60s cooldown, invalidates previous OTP, prevents account enumeration.
+  - Login accepts `email`, `password`, validates user existence and verification state, returns SimpleJWT access & refresh tokens.
+  - Permission classes: `IsVerified`, `IsSeeker`, `IsFacilitator`.
+  - Complete test coverage for signup, verification, resend, login, JWT refresh, and security rules.
+
+### AI Implementation Details
+- Models: `Profile` (OneToOneField to `User`, role choices, `is_verified`), `EmailOTP` (`user`, `otp_hash`, `salt`, `expires_at`, `attempts`, `max_attempts`, `last_sent_at`, `is_used`, `is_invalidated`).
+- Service (`apps/accounts/services.py`): `issue_and_send_otp`, `verify_user_otp`, `hash_otp`.
+- Views & Endpoints (`apps/accounts/views.py`, `urls.py`):
+  - `POST /api/auth/signup/`
+  - `POST /api/auth/verify-email/`
+  - `POST /api/auth/resend-otp/`
+  - `POST /api/auth/login/`
+  - `POST /api/auth/refresh/`
+- Permissions (`apps/accounts/permissions.py`): `IsVerified`, `IsSeeker`, `IsFacilitator`.
+- Tests (`apps/accounts/tests.py`): 18 comprehensive API and security tests.
+
+### Acceptance & Verification
+- Ran system checks: `manage.py check` (0 issues).
+- Ran migration check: `manage.py makemigrations --check` (No pending changes).
+- Ran test suite: `manage.py test apps.accounts.tests apps.common.tests` (20/20 tests passed).
