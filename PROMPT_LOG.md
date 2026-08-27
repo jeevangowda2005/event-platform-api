@@ -90,3 +90,36 @@ This document records key user instructions, architectural prompt guidelines, an
   - Executed & Passed: 29.
   - Skipped under SQLite: 2 (the 2 dedicated PostgreSQL multi-threaded concurrency tests).
   - Status: OK (skipped=2).
+
+## What AI Got Wrong / What I Corrected
+
+### Example 1 — PostgreSQL concurrency test isolation
+
+The initial AI-generated concurrency tests used Django's standard test
+transaction behavior. When executed with PostgreSQL and multiple worker
+threads, the worker connections could not see the uncommitted test data,
+causing event lookups to return HTTP 404.
+
+I diagnosed this from the actual PostgreSQL test failures and changed the
+concurrency tests to use `TransactionTestCase`, which commits setup data
+and allows independent worker connections to observe it.
+
+Verification:
+31/31 tests passed against PostgreSQL 16, including the dedicated
+multi-threaded concurrency tests.
+
+### Example 2 — PostgreSQL test database teardown
+
+The initial concurrency implementation left worker-thread database
+connections open. PostgreSQL therefore reported:
+
+"database test_event_platform_db is being accessed by other users"
+
+during test database destruction.
+
+I corrected the worker implementation by closing each worker thread's
+database connections in a `finally` block after the request completes.
+
+Verification:
+The complete PostgreSQL test suite passed 31/31 and the test database
+was destroyed cleanly without session conflicts.
