@@ -67,9 +67,26 @@ This document records key user instructions, architectural prompt guidelines, an
   - `POST /api/events/<int:pk>/enroll/` (Pessimistic row locking enrollment)
   - `POST /api/events/<int:pk>/cancel/` (Pessimistic row locking cancellation)
   - `GET /api/events/my-enrollments/` (Seeker enrollment history)
-- Tests (`apps/events/tests.py`): 9 comprehensive tests covering CRUD, search filters, date validation, capacity zero rejection, lifecycle (enroll -> cancel -> re-enroll), and multi-threaded concurrency limits.
+- Tests (`apps/events/tests.py`): Comprehensive tests covering CRUD, search filters, date validation, capacity zero rejection, lifecycle (enroll -> cancel -> re-enroll).
+
+---
+
+## Dedicated PostgreSQL Concurrency Verification Update
+
+### Prompt Instruction
+- Add dedicated automated concurrency test: `test_concurrent_enrollment_capacity_10_with_9_active_enrollments`.
+- Fixture requirements: Event `capacity = 10`, 9 active enrollments for 9 different seekers, 5 additional new seekers attempting enrollment concurrently in separate DB transactions via `ThreadPoolExecutor` + `connections.close_all()`.
+- Add second concurrency test: `test_concurrent_same_seeker_enrollment` verifying 2 concurrent requests from the same seeker produce exactly 1 active enrollment and 0 duplicate rows.
+- Engine Awareness: Skip multi-threaded tests explicitly when `connection.vendor != 'postgresql'` so SQLite is not falsely reported as PostgreSQL concurrency verification.
+
+### Implementation Summary
+- Added `test_concurrent_enrollment_capacity_10_with_9_active_enrollments` in `apps/events/tests.py`.
+- Added `test_concurrent_same_seeker_enrollment` in `apps/events/tests.py`.
+- Configured explicit skipping under SQLite with `self.skipTest(...)` detailing vendor requirements.
 
 ### Acceptance & Verification
-- System check: `manage.py check` (0 issues).
-- Migration check: `manage.py makemigrations --check` (No pending changes).
-- Full test suite: `manage.py test apps.events.tests apps.accounts.tests apps.common.tests` (29/29 tests passed).
+- Ran `.venv/bin/python manage.py test apps.events.tests apps.accounts.tests apps.common.tests`:
+  - Total tests: 31.
+  - Executed & Passed: 29.
+  - Skipped under SQLite: 2 (the 2 dedicated PostgreSQL multi-threaded concurrency tests).
+  - Status: OK (skipped=2).

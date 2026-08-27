@@ -292,3 +292,104 @@ class EventManagementAndEnrollmentTests(APITestCase):
         active_db_count = Enrollment.objects.filter(event=event, status=EnrollmentStatus.ENROLLED).count()
         self.assertEqual(active_db_count, 1)
 
+    def test_concurrent_enrollment_capacity_10_with_9_active_enrollments(self):
+        if connection.vendor != 'postgresql':
+            self.skipTest("Multi-threaded select_for_update row locking test requires a PostgreSQL database engine; skipped under SQLite.")
+
+        # Create event with capacity = 10
+        event = Event.objects.create(
+            title="Capacity 10 Contention Event",
+            description="Testing 9 active enrollments + 5 concurrent seekers",
+            language="English",
+            location="New York",
+            starts_at=self.starts_at,
+            ends_at=self.ends_at,
+            capacity=10,
+            created_by=self.facilitator
+        )
+
+        # Create 9 initial active enrollments for 9 different seekers
+        for i in range(9):
+            s = User.objects.create_user(username=f"initial_seeker_{i}@example.com", email=f"initial_seeker_{i}@example.com", password="Password123!")
+            Profile.objects.create(user=s, role=Role.SEEKER, is_verified=True)
+            Enrollment.objects.create(event=event, seeker=s, status=EnrollmentStatus.ENROLLED)
+
+        self.assertEqual(Enrollment.objects.filter(event=event, status=EnrollmentStatus.ENROLLED).count(), 9)
+
+        # Create 5 additional different seekers
+        new_seekers = []
+        for i in range(5):
+            s = User.objects.create_user(username=f"new_seeker_{i}@example.com", email=f"new_seeker_{i}@example.com", password="Password123!")
+            Profile.objects.create(user=s, role=Role.SEEKER, is_verified=True)
+            new_seekers.append(s)
+
+        def attempt_enrollment(seeker_user):
+            connections.close_all()
+            from rest_framework.test import APIClient
+            c = APIClient()
+            c.force_authenticate(user=seeker_user)
+            response = c.post(f'/api/events/{event.id}/enroll/')
+            return response.status_code, response.data.get('code')
+
+        with ThreadPoolExecutor(max_workers=5) as executor:
+            futures = [executor.submit(attempt_enrollment, seeker) for seeker in new_seekers]
+            results = [f.result() for f in futures]
+
+        success_count = sum(1 for status_code, _ in results if status_code == 200)
+        full_count = sum(1 for status_code, code in results if status_code == 400 and code == 'event_full')
+
+        # Exactly 1 of the 5 new enrollment attempts succeeds
+        self.assertEqual(success_count, 1)
+        # Exactly 4 fail because the event is full
+        self.assertEqual(full_count, 4)
+
+        # Final active enrollment count MUST BE exactly 10 (NEVER exceeds 10)
+        final_active_count = Enrollment.objects.filter(event=event, status=EnrollmentStatus.ENROLLED).count()
+        self.assertEqual(final_active_count, 10)
+
+        # Total enrollment records for this event = 14 (9 initial + 5 attempts, no duplicate rows)
+        self.assertEqual(Enrollment.objects.filter(event=event).count(), 14)
+
+    def test_concurrent_same_seeker_enrollment(self):
+        if connection.vendor != 'postgresql':
+            self.skipTest("Multi-threaded select_for_update row locking test requires a PostgreSQL database engine; skipped under SQLite.")
+
+        event = Event.objects.create(
+            title="Single Seeker Race Event",
+            description="Testing same seeker concurrent enrollment",
+            language="English",
+            location="Chicago",
+            starts_at=self.starts_at,
+            ends_at=self.ends_at,
+            capacity=5,
+            created_by=self.facilitator
+        )
+
+        same_seeker = User.objects.create_user(username="sameseeker@example.com", email="sameseeker@example.com", password="Password123!")
+        Profile.objects.create(user=same_seeker, role=Role.SEEKER, is_verified=True)
+
+        def attempt_enrollment():
+            connections.close_all()
+            from rest_framework.test import APIClient
+            c = APIClient()
+            c.force_authenticate(user=same_seeker)
+            response = c.post(f'/api/events/{event.id}/enroll/')
+            return response.status_code, response.data.get('code')
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            f1 = executor.submit(attempt_enrollment)
+            f2 = executor.submit(attempt_enrollment)
+            results = [f1.result(), f2.result()]
+
+        status_codes = [r[0] for r in results]
+        codes = [r[1] for r in results]
+
+        # Exactly 1 success, 1 rejection or already_enrolled
+        self.assertIn(200, status_codes)
+
+        # Final DB check: Exactly ONE Enrollment record for (event, same_seeker)
+        seeker_enrollments = Enrollment.objects.filter(event=event, seeker=same_seeker)
+        self.assertEqual(seeker_enrollments.count(), 1)
+        self.assertEqual(seeker_enrollments.first().status, EnrollmentStatus.ENROLLED)
+
+
