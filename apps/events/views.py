@@ -3,7 +3,7 @@ from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.exceptions import ValidationError, PermissionDenied, NotFound
 from django.db import models, transaction
-from django.db.models import Q
+from django.db.models import Q, Count
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
@@ -23,8 +23,11 @@ class EventListCreateView(generics.ListCreateAPIView):
             return [IsFacilitator()]
         return [IsVerified()]
 
+
     def get_queryset(self):
-        queryset = Event.objects.all().order_by('starts_at', 'id')
+        queryset = Event.objects.select_related('created_by').annotate(
+            active_enrollments_cnt=Count('enrollments', filter=Q(enrollments__status=EnrollmentStatus.ENROLLED))
+        ).order_by('starts_at', 'id')
         params = self.request.query_params
 
         # Filter: Search query in title or description
@@ -67,7 +70,10 @@ class MyEventsView(generics.ListAPIView):
     pagination_class = StandardPageNumberPagination
 
     def get_queryset(self):
-        return Event.objects.filter(created_by=self.request.user).order_by('starts_at', 'id')
+        return Event.objects.filter(created_by=self.request.user).select_related('created_by').annotate(
+            active_enrollments_cnt=Count('enrollments', filter=Q(enrollments__status=EnrollmentStatus.ENROLLED))
+        ).order_by('starts_at', 'id')
+
 
 
 class EventDetailView(generics.RetrieveUpdateDestroyAPIView):

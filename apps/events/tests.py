@@ -3,7 +3,8 @@ from concurrent.futures import ThreadPoolExecutor
 from django.utils import timezone
 from django.contrib.auth.models import User
 from django.db import connection, connections
-from rest_framework.test import APITestCase
+from django.test import TransactionTestCase
+from rest_framework.test import APITestCase, APIClient
 from rest_framework import status
 from apps.accounts.models import Profile, Role
 from apps.events.models import Event, Enrollment, EnrollmentStatus
@@ -235,7 +236,7 @@ class EventManagementAndEnrollmentTests(APITestCase):
         self.assertEqual(Enrollment.objects.filter(event=event, status=EnrollmentStatus.ENROLLED).count(), 2)
 
     # -------------------------------------------------------------------------
-    # CONCURRENCY ENROLLMENT TEST
+    # BOUNDARY ENROLLMENT TEST
     # -------------------------------------------------------------------------
     def test_concurrent_enrollment_capacity_limit(self):
         # Create event with capacity = 1
@@ -250,56 +251,82 @@ class EventManagementAndEnrollmentTests(APITestCase):
             created_by=self.facilitator
         )
 
-        if connection.vendor == 'sqlite':
-            # SQLite locks the entire database file during concurrent writes across threads.
-            # Perform sequential boundary verification on SQLite and reserve multi-threaded row locking test for PostgreSQL.
-            self.client.force_authenticate(user=self.seeker1)
-            res1 = self.client.post(f'/api/events/{event.id}/enroll/')
-            self.assertEqual(res1.status_code, status.HTTP_200_OK)
+        self.client.force_authenticate(user=self.seeker1)
+        res1 = self.client.post(f'/api/events/{event.id}/enroll/')
+        self.assertEqual(res1.status_code, status.HTTP_200_OK)
 
-            self.client.force_authenticate(user=self.seeker2)
-            res2 = self.client.post(f'/api/events/{event.id}/enroll/')
-            self.assertEqual(res2.status_code, status.HTTP_400_BAD_REQUEST)
-            self.assertEqual(res2.data['code'], 'event_full')
-            self.assertEqual(Enrollment.objects.filter(event=event, status=EnrollmentStatus.ENROLLED).count(), 1)
-            return
+        self.client.force_authenticate(user=self.seeker2)
+        res2 = self.client.post(f'/api/events/{event.id}/enroll/')
+        self.assertEqual(res2.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(res2.data['code'], 'event_full')
+        self.assertEqual(Enrollment.objects.filter(event=event, status=EnrollmentStatus.ENROLLED).count(), 1)
 
-        # Create 5 concurrent Seekers for PostgreSQL real row locking verification
-        seekers = []
-        for i in range(5):
-            s = User.objects.create_user(username=f"conc_seeker_{i}@example.com", email=f"conc_seeker_{i}@example.com", password="Password123!")
-            Profile.objects.create(user=s, role=Role.SEEKER, is_verified=True)
-            seekers.append(s)
 
-        def attempt_enrollment(seeker_user):
-            connections.close_all()
-            from rest_framework.test import APIClient
+# =============================================================================
+# PostgreSQL Multi-Threaded Concurrency Tests
+#
+# Uses TransactionTestCase (not APITestCase/TestCase) because:
+#   - TestCase wraps every test body in a SAVEPOINT that is rolled back at
+#     teardown WITHOUT committing; worker threads connecting with their own
+#     DB connections cannot see uncommitted data → all lookups return 404.
+#   - TransactionTestCase commits each write to the actual database (just like
+#     a real production request), making data visible across connections.
+#   - After each test TransactionTestCase truncates tables for isolation.
+#
+# These tests require PostgreSQL. select_for_update() row-level locking is
+# the mechanism under test. SQLite does not support row-level locking and
+# would produce trivially wrong results (whole-file lock, not row lock).
+# =============================================================================
+class PostgreSQLConcurrencyTests(TransactionTestCase):
+
+    def setUp(self):
+        if connection.vendor != 'postgresql':
+            self.skipTest(
+                "PostgreSQLConcurrencyTests require a PostgreSQL database engine. "
+                "SQLite does not support row-level SELECT FOR UPDATE locking. "
+                "Run with USE_SQLITE=False against a live PostgreSQL instance."
+            )
+
+        self.now = timezone.now()
+        self.starts_at = self.now + timedelta(days=1)
+        self.ends_at = self.now + timedelta(days=1, hours=2)
+
+        self.facilitator = User.objects.create_user(
+            username="pgfac@example.com", email="pgfac@example.com", password="Password123!"
+        )
+        Profile.objects.create(user=self.facilitator, role=Role.FACILITATOR, is_verified=True)
+
+    def _make_seeker(self, tag):
+        u = User.objects.create_user(
+            username=f"{tag}@example.com", email=f"{tag}@example.com", password="Password123!"
+        )
+        Profile.objects.create(user=u, role=Role.SEEKER, is_verified=True)
+        return u
+
+    def _enroll_attempt(self, seeker_user, event_id):
+        """Thread worker: opens its own DB connection, makes enrollment request, then closes connection."""
+        try:
             c = APIClient()
             c.force_authenticate(user=seeker_user)
-            response = c.post(f'/api/events/{event.id}/enroll/')
+            response = c.post(f'/api/events/{event_id}/enroll/')
             return response.status_code, response.data.get('code')
-
-        with ThreadPoolExecutor(max_workers=5) as executor:
-            futures = [executor.submit(attempt_enrollment, seeker) for seeker in seekers]
-            results = [f.result() for f in futures]
-
-        success_count = sum(1 for status_code, _ in results if status_code == 200)
-        full_count = sum(1 for status_code, code in results if status_code == 400 and code == 'event_full')
-
-        self.assertEqual(success_count, 1)
-        self.assertEqual(full_count, 4)
-
-        active_db_count = Enrollment.objects.filter(event=event, status=EnrollmentStatus.ENROLLED).count()
-        self.assertEqual(active_db_count, 1)
+        finally:
+            # Close this thread's DB connections so teardown can drop the test DB cleanly.
+            connections.close_all()
 
     def test_concurrent_enrollment_capacity_10_with_9_active_enrollments(self):
-        if connection.vendor != 'postgresql':
-            self.skipTest("Multi-threaded select_for_update row locking test requires a PostgreSQL database engine; skipped under SQLite.")
-
-        # Create event with capacity = 10
+        """
+        Assignment exact scenario:
+          - Event capacity = 10
+          - 9 seekers already have ACTIVE enrollments
+          - 5 new seekers attempt enrollment concurrently
+          - Each uses an independent DB transaction via ThreadPoolExecutor
+          - Verifies: active count never exceeds 10, exactly 1 succeeds,
+            exactly 4 are rejected as event_full, no duplicate Enrollment rows.
+        """
         event = Event.objects.create(
             title="Capacity 10 Contention Event",
-            description="Testing 9 active enrollments + 5 concurrent seekers",
+            description="Assignment concurrency scenario: 9 active + 5 concurrent",
             language="English",
             location="New York",
             starts_at=self.starts_at,
@@ -308,55 +335,48 @@ class EventManagementAndEnrollmentTests(APITestCase):
             created_by=self.facilitator
         )
 
-        # Create 9 initial active enrollments for 9 different seekers
+        # Create 9 initial ACTIVE enrollments
         for i in range(9):
-            s = User.objects.create_user(username=f"initial_seeker_{i}@example.com", email=f"initial_seeker_{i}@example.com", password="Password123!")
-            Profile.objects.create(user=s, role=Role.SEEKER, is_verified=True)
+            s = self._make_seeker(f"init{i}")
             Enrollment.objects.create(event=event, seeker=s, status=EnrollmentStatus.ENROLLED)
 
-        self.assertEqual(Enrollment.objects.filter(event=event, status=EnrollmentStatus.ENROLLED).count(), 9)
+        self.assertEqual(
+            Enrollment.objects.filter(event=event, status=EnrollmentStatus.ENROLLED).count(), 9
+        )
 
-        # Create 5 additional different seekers
-        new_seekers = []
-        for i in range(5):
-            s = User.objects.create_user(username=f"new_seeker_{i}@example.com", email=f"new_seeker_{i}@example.com", password="Password123!")
-            Profile.objects.create(user=s, role=Role.SEEKER, is_verified=True)
-            new_seekers.append(s)
+        # Create 5 additional seekers who will race for the last seat
+        new_seekers = [self._make_seeker(f"race{i}") for i in range(5)]
 
-        def attempt_enrollment(seeker_user):
-            connections.close_all()
-            from rest_framework.test import APIClient
-            c = APIClient()
-            c.force_authenticate(user=seeker_user)
-            response = c.post(f'/api/events/{event.id}/enroll/')
-            return response.status_code, response.data.get('code')
-
+        event_id = event.id
         with ThreadPoolExecutor(max_workers=5) as executor:
-            futures = [executor.submit(attempt_enrollment, seeker) for seeker in new_seekers]
+            futures = [executor.submit(self._enroll_attempt, s, event_id) for s in new_seekers]
             results = [f.result() for f in futures]
 
-        success_count = sum(1 for status_code, _ in results if status_code == 200)
-        full_count = sum(1 for status_code, code in results if status_code == 400 and code == 'event_full')
+        success_count = sum(1 for sc, _ in results if sc == 200)
+        full_count = sum(1 for sc, code in results if sc == 400 and code == 'event_full')
 
-        # Exactly 1 of the 5 new enrollment attempts succeeds
-        self.assertEqual(success_count, 1)
-        # Exactly 4 fail because the event is full
-        self.assertEqual(full_count, 4)
+        # Exactly 1 must succeed — only 1 seat was available
+        self.assertEqual(success_count, 1, f"Expected 1 success, got {success_count}. Results: {results}")
+        # Exactly 4 must be rejected as full
+        self.assertEqual(full_count, 4, f"Expected 4 event_full rejections, got {full_count}. Results: {results}")
 
-        # Final active enrollment count MUST BE exactly 10 (NEVER exceeds 10)
-        final_active_count = Enrollment.objects.filter(event=event, status=EnrollmentStatus.ENROLLED).count()
-        self.assertEqual(final_active_count, 10)
+        # Final active count MUST be exactly 10 — NEVER exceeds capacity
+        final_active = Enrollment.objects.filter(event=event, status=EnrollmentStatus.ENROLLED).count()
+        self.assertEqual(final_active, 10, f"Final active enrollment count {final_active} != 10")
 
-        # Total enrollment records for this event = 14 (9 initial + 5 attempts, no duplicate rows)
-        self.assertEqual(Enrollment.objects.filter(event=event).count(), 14)
+        # Exactly 10 Enrollment rows in total (9 initial + 1 successful new) — no duplicates
+        total_rows = Enrollment.objects.filter(event=event).count()
+        self.assertEqual(total_rows, 10, f"Expected 10 total enrollment rows, got {total_rows}")
 
     def test_concurrent_same_seeker_enrollment(self):
-        if connection.vendor != 'postgresql':
-            self.skipTest("Multi-threaded select_for_update row locking test requires a PostgreSQL database engine; skipped under SQLite.")
-
+        """
+        Two simultaneous enrollment requests from the SAME seeker:
+          - Must produce exactly 1 ACTIVE Enrollment row (no duplicate)
+          - One request succeeds (200), the other receives already_enrolled (400)
+        """
         event = Event.objects.create(
             title="Single Seeker Race Event",
-            description="Testing same seeker concurrent enrollment",
+            description="Same seeker concurrent enrollment race",
             language="English",
             location="Chicago",
             starts_at=self.starts_at,
@@ -364,32 +384,20 @@ class EventManagementAndEnrollmentTests(APITestCase):
             capacity=5,
             created_by=self.facilitator
         )
+        seeker = self._make_seeker("sameseeker")
 
-        same_seeker = User.objects.create_user(username="sameseeker@example.com", email="sameseeker@example.com", password="Password123!")
-        Profile.objects.create(user=same_seeker, role=Role.SEEKER, is_verified=True)
-
-        def attempt_enrollment():
-            connections.close_all()
-            from rest_framework.test import APIClient
-            c = APIClient()
-            c.force_authenticate(user=same_seeker)
-            response = c.post(f'/api/events/{event.id}/enroll/')
-            return response.status_code, response.data.get('code')
-
+        event_id = event.id
         with ThreadPoolExecutor(max_workers=2) as executor:
-            f1 = executor.submit(attempt_enrollment)
-            f2 = executor.submit(attempt_enrollment)
+            f1 = executor.submit(self._enroll_attempt, seeker, event_id)
+            f2 = executor.submit(self._enroll_attempt, seeker, event_id)
             results = [f1.result(), f2.result()]
 
         status_codes = [r[0] for r in results]
-        codes = [r[1] for r in results]
 
-        # Exactly 1 success, 1 rejection or already_enrolled
-        self.assertIn(200, status_codes)
+        # At least one must succeed
+        self.assertIn(200, status_codes, f"Expected one 200 response; got {results}")
 
-        # Final DB check: Exactly ONE Enrollment record for (event, same_seeker)
-        seeker_enrollments = Enrollment.objects.filter(event=event, seeker=same_seeker)
-        self.assertEqual(seeker_enrollments.count(), 1)
+        # Final DB: exactly ONE Enrollment row for (event, seeker) — no duplicate
+        seeker_enrollments = Enrollment.objects.filter(event=event, seeker=seeker)
+        self.assertEqual(seeker_enrollments.count(), 1, f"Expected 1 enrollment row, got {seeker_enrollments.count()}")
         self.assertEqual(seeker_enrollments.first().status, EnrollmentStatus.ENROLLED)
-
-

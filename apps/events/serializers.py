@@ -29,7 +29,10 @@ class EventSerializer(serializers.ModelSerializer):
         read_only_fields = ['id', 'created_by_email', 'created_at', 'updated_at']
 
     def get_active_enrollments_count(self, obj) -> int:
+        if hasattr(obj, 'active_enrollments_cnt'):
+            return obj.active_enrollments_cnt
         return obj.enrollments.filter(status=EnrollmentStatus.ENROLLED).count()
+
 
     def get_available_seats_count(self, obj):
         if obj.capacity is None:

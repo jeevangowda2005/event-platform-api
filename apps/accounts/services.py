@@ -5,6 +5,7 @@ from datetime import timedelta
 from django.utils import timezone
 from django.core.mail import send_mail
 from django.conf import settings
+from django.db import connection, transaction
 from decouple import config
 from apps.accounts.models import EmailOTP
 
@@ -23,10 +24,8 @@ def hash_otp(salt: str, otp_code: str) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-from django.db import connection, transaction
-
-
 def issue_and_send_otp(user) -> None:
+
     now = timezone.now()
 
     with transaction.atomic():
