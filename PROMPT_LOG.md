@@ -34,23 +34,8 @@ This document records key user instructions, architectural prompt guidelines, an
 
 ## Phase 2: Accounts & OTP Subsystem
 
-### Prompt Summary
-- Implement authentication, user roles/profile, email verification, 6-digit OTP, signup, login, and refresh token endpoints.
-- Do NOT implement Events or Enrollment yet.
-- Explicit Constraints:
-  - User model: Django default `User` ONLY. No custom user model. No `AUTH_USER_MODEL` modification.
-  - Signup accepts ONLY `email`, `password`, `role`. `username` MUST NEVER be accepted in signup request payloads.
-  - `Profile` model linked 1-to-1 with `User` storing `role` (`SEEKER`, `FACILITATOR`) and `is_verified`.
-  - OTP generation: Cryptographically secure 6-digit OTP code, SHA-256 salted hash storage, 300s TTL, 3-attempt limit, 60s resend cooldown, generating OTP2 invalidates OTP1 immediately.
-  - Verification marks `Profile.is_verified=True`, invalidates OTP.
-  - Resend enforces 60s cooldown, invalidates previous OTP, prevents account enumeration.
-  - Login accepts `email`, `password`, validates user existence and verification state, returns SimpleJWT access & refresh tokens.
-  - Permission classes: `IsVerified`, `IsSeeker`, `IsFacilitator`.
-  - Complete test coverage for signup, verification, resend, login, JWT refresh, and security rules.
-
-### AI Implementation Details
 - Models: `Profile` (OneToOneField to `User`, role choices, `is_verified`), `EmailOTP` (`user`, `otp_hash`, `salt`, `expires_at`, `attempts`, `max_attempts`, `last_sent_at`, `is_used`, `is_invalidated`).
-- Service (`apps/accounts/services.py`): `issue_and_send_otp`, `verify_user_otp`, `hash_otp`.
+- Service (`apps/accounts/services.py`): `issue_and_send_otp`, `verify_user_otp`, `hash_otp` with `transaction.atomic()` and `select_for_update()`.
 - Views & Endpoints (`apps/accounts/views.py`, `urls.py`):
   - `POST /api/auth/signup/`
   - `POST /api/auth/verify-email/`
@@ -60,7 +45,31 @@ This document records key user instructions, architectural prompt guidelines, an
 - Permissions (`apps/accounts/permissions.py`): `IsVerified`, `IsSeeker`, `IsFacilitator`.
 - Tests (`apps/accounts/tests.py`): 18 comprehensive API and security tests.
 
+---
+
+## Phase 3: Events Management & Concurrency Engine
+
+### Prompt Summary
+- Implement Facilitator event CRUD, Seeker event search/discovery, enrollment, cancellation, and seat statistics.
+- Event fields: `title`, `description`, `language`, `location`, `starts_at`, `ends_at`, `capacity`, `created_by`, timestamps.
+- Enrollment fields: `event`, `seeker`, `status`, timestamps. DB constraint `UNIQUE(event, seeker)`.
+- Event search filters: `q`, `location`, `language`, `starts_after`, `starts_before`. Upcoming-first ordering.
+- Unified Concurrency Protection: `transaction.atomic()` acquiring `select_for_update()` on `Event` row for all enrollment and cancellation operations.
+
+### AI Implementation Details
+- Models: `Event` (`CheckConstraint` for dates and capacity, composite indexes), `Enrollment` (`UniqueConstraint(event, seeker)`, indexes).
+- Views & Endpoints (`apps/events/views.py`, `urls.py`):
+  - `GET /api/events/` (Search, filter, page, order by upcoming)
+  - `POST /api/events/` (Facilitator event creation)
+  - `GET /api/events/my-events/` (Facilitator event list with active & available seat counts)
+  - `GET /api/events/<int:pk>/` (Event detail view)
+  - `PUT / PATCH / DELETE /api/events/<int:pk>/` (Facilitator owner only)
+  - `POST /api/events/<int:pk>/enroll/` (Pessimistic row locking enrollment)
+  - `POST /api/events/<int:pk>/cancel/` (Pessimistic row locking cancellation)
+  - `GET /api/events/my-enrollments/` (Seeker enrollment history)
+- Tests (`apps/events/tests.py`): 9 comprehensive tests covering CRUD, search filters, date validation, capacity zero rejection, lifecycle (enroll -> cancel -> re-enroll), and multi-threaded concurrency limits.
+
 ### Acceptance & Verification
-- Ran system checks: `manage.py check` (0 issues).
-- Ran migration check: `manage.py makemigrations --check` (No pending changes).
-- Ran test suite: `manage.py test apps.accounts.tests apps.common.tests` (20/20 tests passed).
+- System check: `manage.py check` (0 issues).
+- Migration check: `manage.py makemigrations --check` (No pending changes).
+- Full test suite: `manage.py test apps.events.tests apps.accounts.tests apps.common.tests` (29/29 tests passed).

@@ -23,7 +23,7 @@ def hash_otp(salt: str, otp_code: str) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-from django.db import transaction
+from django.db import connection, transaction
 
 
 def issue_and_send_otp(user) -> None:
@@ -31,7 +31,10 @@ def issue_and_send_otp(user) -> None:
 
     with transaction.atomic():
         # Check cooldown against the user's latest OTP with row lock
-        latest_otp = EmailOTP.objects.select_for_update().filter(user=user).order_by('-created_at').first()
+        qs = EmailOTP.objects.filter(user=user).order_by('-created_at')
+        if connection.vendor != 'sqlite':
+            qs = qs.select_for_update()
+        latest_otp = qs.first()
         if latest_otp and (now - latest_otp.last_sent_at).total_seconds() < OTP_RESEND_COOLDOWN_SECONDS:
             remaining_seconds = int(OTP_RESEND_COOLDOWN_SECONDS - (now - latest_otp.last_sent_at).total_seconds())
             raise ValueError(
@@ -77,9 +80,13 @@ def verify_user_otp(user, otp_code_input: str) -> tuple[bool, str, str]:
     """
     now = timezone.now()
     with transaction.atomic():
-        otp_record = EmailOTP.objects.select_for_update().filter(
+        qs = EmailOTP.objects.filter(
             user=user, is_invalidated=False, is_used=False
-        ).order_by('-created_at').first()
+        ).order_by('-created_at')
+        if connection.vendor != 'sqlite':
+            qs = qs.select_for_update()
+        otp_record = qs.first()
+
 
         if not otp_record:
             return False, "Invalid or no active OTP found for this user.", "otp_invalid"

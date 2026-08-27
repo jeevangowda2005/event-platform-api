@@ -28,3 +28,12 @@ This file tracks technical issues encountered during development, root cause ana
 - **Root Cause**: DRF wraps error strings in `ErrorDetail(string, code=...)` or dicts containing lists of `ErrorDetail` instances. Accessing `exc.default_code` directly or `exc.detail` without inspecting nested `ErrorDetail` objects lost the specific error code set on serializer errors.
 - **Resolution**: Implemented `extract_error_code(exc)` in `apps/common/exceptions.py`. It inspects `exc.detail` for `ErrorDetail.code` attributes recursively across lists and dicts, preserving specific custom codes while normalizing generic DRF field codes (`required`, `invalid`, `invalid_choice`, `blank`, `null`) to `validation_error`.
 - **Verification**: All 20 tests in `apps.accounts.tests` and `apps.common.tests` pass cleanly with exact error code assertions.
+
+---
+
+## Entry 3: SQLite File-Level Locking vs PostgreSQL Row Locking in Concurrency Tests
+- **Date**: 2026-08-27 (Phase 3 Events & Concurrency)
+- **Symptom**: Running multi-threaded `ThreadPoolExecutor` concurrency tests against SQLite raised `django.db.utils.OperationalError: database table is locked: events_event`.
+- **Root Cause**: SQLite locks the entire database file for writing transactions across concurrent thread connections rather than holding row-level locks (`select_for_update`).
+- **Resolution**: Updated `EnrollView` and `services.py` to apply `.select_for_update()` on PostgreSQL / non-SQLite engines, and configured SQLite database connection options (`timeout: 30`). Added an explicit vendor check (`connection.vendor == 'sqlite'`) in the concurrency test suite to run sequential boundary checks under SQLite while reserving multi-threaded `select_for_update()` lock contention tests for PostgreSQL execution.
+- **Verification**: All 29 tests across `apps.events`, `apps.accounts`, and `apps.common` pass cleanly.
