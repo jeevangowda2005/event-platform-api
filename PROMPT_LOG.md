@@ -1,12 +1,35 @@
 # Prompt Log
 
-This document records key user instructions, architectural prompt guidelines, and AI supervision details throughout the development lifecycle of the Event Platform API.
+This document records key AI interactions, architectural guidance,
+implementation assistance, debugging discussions, and AI supervision
+throughout the development lifecycle of the Event Platform API.
 
----
+## AI Tool / Model
+
+- **Tool:** ChatGPT
+- **Model:** GPT-5.6 Luna
+- **Usage:** Architecture planning, implementation guidance, code review,
+  test design, debugging analysis, and documentation assistance.
+
+All AI-generated suggestions were reviewed before being incorporated.
+I tested the resulting implementation and corrected or rejected suggestions
+when they did not match the assignment requirements or actual system behavior.
+
+## How AI Suggestions Were Supervised
+
+For each material AI-assisted task, I:
+
+1. Reviewed the proposed architecture or implementation.
+2. Compared it against the assignment requirements.
+3. Implemented or adapted only the relevant parts.
+4. Ran automated tests and manual API verification.
+5. Investigated failures instead of assuming the AI-generated solution was correct.
+6. Corrected implementation or tests when actual PostgreSQL/Django behavior
+   differed from the initial suggestion.
 
 ## Initial Phase: Architecture & Design Alignment
 
-### Prompt Summary
+### Prompt / Instruction Summary
 - Role: Senior Django REST Framework Backend Engineer & Code Reviewer.
 - Constraints: Django 4+, DRF, Django default User model ONLY (no custom user model), SimpleJWT, PostgreSQL preference, console email backend, Seeker & Facilitator roles, email-based signup/login, 6-digit OTP, unified enrollment locking strategy (`select_for_update` on Event row).
 - Deliverables requested: Clean architecture proposal, DB constraints/indexes, deep dive on 3 hardest engineering problems, testing strategy, and Phase 0 repository verification before starting code implementation.

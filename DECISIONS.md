@@ -1,38 +1,162 @@
 # Architectural Decisions Record (ADR)
 
-## Decision 1: Default Django User Model vs Custom User Model
-- **Context**: The assignment strictly mandates using Django's default `django.contrib.auth.models.User` without custom user models or modifying `AUTH_USER_MODEL`. However, signup must accept only `email`, `password`, `role` (no `username`).
-- **Decision**: Attach a `Profile` model (1-to-1 with `User`) storing `role` (`SEEKER`, `FACILITATOR`) and `is_verified`. Map `User.username = email.lower()` internally during signup.
-- **Consequences**: Satisfies default User model requirement while hiding `username` from external API payloads. Database `UNIQUE` constraint on `username` guarantees email uniqueness.
+## Decision 1: Default Django User Model
 
-## Decision 2: Unified Enrollment Concurrency Control Strategy
-- **Context**: Prevent overbooking when capacity is limited under high concurrent request volume (e.g. 5 concurrent requests attempting enrollment for 1 available seat).
-- **Decision**: Use a single, unified serialization strategy for ALL enrollment/cancellation operations:
-  1. Open `transaction.atomic()`.
-  2. Execute `Event.objects.select_for_update().get(id=event_id)` to acquire an exclusive row lock on the `Event`.
-  3. Inspect existing `Enrollment` record for `(event, seeker)`.
-  4. Check event timing (`starts_at`, `ends_at`).
-  5. If `capacity IS NOT NULL`, count active enrollments (`status='ENROLLED'`). Reject if `active_count >= capacity`.
-  6. Create new enrollment or update existing `CANCELED` enrollment to `ENROLLED`.
-  7. Commit transaction.
-- **Consequences**: Every enrollment/cancellation request for a given event serializes strictly at the PostgreSQL database row level. Completely prevents race conditions across multi-worker WSGI processes.
+### Context
+The assignment requires using Django's default User model and does not allow a custom User model. However, signup should accept email instead of username.
 
-## Decision 3: Enrollment Lifecycle & Unique Constraint
-- **Context**: Need to support `ENROLLED` -> `CANCELED` -> `ENROLLED` without violating database uniqueness or leaving duplicate orphan rows.
-- **Decision**: Single row per `(event, seeker)` pair with `UniqueConstraint(fields=['event', 'seeker'])` and a `status` field (`ENROLLED` / `CANCELED`).
-- **Consequences**: Re-enrollment toggles `CANCELED` to `ENROLLED` within the atomic transaction. Prevents duplicate rows while tracking enrollment status cleanly.
+### Options Considered
+1. Create a custom User model.
+2. Use the default Django User model and store email in username.
+3. Create a separate user identity table.
 
-## Decision 4: OTP Security & Lifecycle Policy
-- **Context**: Prevent brute-force attacks, unsafe resend behavior, and data leakage.
-- **Decision**:
-  - OTPs are 6-digit cryptographically secure numeric codes.
-  - OTPs are hashed using SHA-256 with a unique per-OTP salt (`hashlib.sha256(f"{salt}:{otp}".encode())`) before database storage. Plaintext OTP is never stored in DB or logged.
-  - Generating a new OTP immediately marks previous unverified OTPs as superseded (`is_invalidated=True`).
-  - Strict 60-second resend cooldown (`resend_cooldown`) and 5-minute TTL (`otp_expired`).
-  - Maximum 3 failed verification attempts before invalidating the OTP (`otp_attempts_exhausted`).
-  - Successful verification invalidates the OTP (`is_used=True`).
-  - OTP is delivered via Django console email backend and NEVER returned in API responses or written to standard logs.
+### Decision
+Use Django's default User model.
 
-## Decision 5: Standardized Error Payload
-- **Context**: Require a consistent error format across all endpoints and exception types.
-- **Decision**: Implement a custom DRF `exception_handler` returning `{"detail": "<message>", "code": "<error_code>"}` for all validation, authentication, authorization, and model state errors.
+During signup, the normalized lowercase email is stored in `User.username`.
+
+A separate Profile model stores:
+- role
+- is_verified
+
+### Trade-off
+This satisfies the assignment requirement and keeps the API email-based. The trade-off is that the internal Django username field is used to store the email.
+
+---
+
+## Decision 2: Enrollment Concurrency
+
+### Context
+Multiple seekers can try to enroll in the same event at the same time. Without locking, the event capacity could be exceeded.
+
+Example:
+
+- Capacity = 10
+- Current enrollments = 9
+- 5 seekers try to enroll at the same time
+
+Only one should succeed.
+
+### Options Considered
+1. Check capacity without database locking.
+2. Use optimistic locking and retries.
+3. Lock the Event row using `select_for_update()`.
+4. Use only a database constraint.
+
+### Decision
+Use PostgreSQL row-level locking with `select_for_update()` inside `transaction.atomic()`.
+
+The process is:
+
+1. Start a transaction.
+2. Lock the Event row.
+3. Check the seeker's existing enrollment.
+4. Check event timing.
+5. Count active enrollments.
+6. Check capacity.
+7. Create or reactivate the enrollment.
+8. Commit the transaction.
+
+### Trade-off
+This guarantees that concurrent enrollment requests for the same event are processed safely.
+
+The trade-off is that requests for the same event must wait for the row lock. This is acceptable because preventing overbooking is more important than maximum concurrency.
+
+---
+
+## Decision 3: Enrollment Lifecycle
+
+### Context
+A seeker should be able to:
+
+ENROLLED → CANCELED → ENROLLED
+
+A simple unique `(event, seeker)` rule could cause problems if a new row is created after cancellation.
+
+### Options Considered
+1. Create a new row for every enrollment.
+2. Allow duplicate enrollment rows.
+3. Keep one row and change its status.
+4. Use a partial unique constraint for active enrollments.
+
+### Decision
+Keep one Enrollment row for each `(event, seeker)` pair.
+
+Use:
+
+- `ENROLLED`
+- `CANCELED`
+
+The database has a unique constraint on:
+
+`(event, seeker)`
+
+When a canceled seeker enrolls again, the existing row is changed from `CANCELED` to `ENROLLED`.
+
+### Trade-off
+This prevents duplicate enrollment rows and supports re-enrollment.
+
+The trade-off is that multiple enrollment cycles are represented using the same row and status changes instead of creating a new row for every cycle.
+
+---
+
+## Decision 4: OTP Security and Resend
+
+### Context
+OTP verification needs protection against brute-force attempts, replay attacks, expiry, and unsafe resend behavior.
+
+### Options Considered
+1. Store OTP in plaintext.
+2. Store a simple hash.
+3. Store a salted hash with expiry and attempt limits.
+4. Return the OTP in the API response.
+
+### Decision
+Use a secure 6-digit OTP system.
+
+Rules:
+
+- OTP is randomly generated.
+- OTP is 6 digits.
+- Each OTP has a unique salt.
+- Only the SHA-256 hash is stored.
+- OTP expires after 5 minutes.
+- Maximum 3 failed attempts are allowed.
+- OTP becomes invalid after 3 failed attempts.
+- Resend cooldown is 60 seconds.
+- A new OTP immediately invalidates the previous OTP.
+- OTP is invalidated after successful verification.
+- OTP is never returned in an API response.
+- Plaintext OTP is not stored in the database.
+- Plaintext OTP is not written to normal application logs.
+- OTP operations use `transaction.atomic()` and `select_for_update()`.
+
+### Trade-off
+This provides better protection against OTP guessing, replay, and database exposure.
+
+The trade-off is that the OTP system requires additional database fields and transaction logic.
+
+For this assignment, Django's console email backend is used, so the OTP can be seen in the development console for testing.
+
+---
+
+## Decision 5: Standard API Error Format
+
+### Context
+Different DRF errors can have different response formats. The assignment requires a consistent error structure.
+
+### Options Considered
+1. Use DRF's default error responses.
+2. Handle errors separately inside every view.
+3. Use one centralized exception handler.
+
+### Decision
+Use a centralized DRF exception handler.
+
+All API errors follow this format:
+
+```json
+{
+  "detail": "Descriptive message",
+  "code": "error_code"
+}
